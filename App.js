@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   Modal,
   Platform,
   Pressable,
@@ -17,6 +18,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 
 // Kunci dan bentuk data sama seperti versi sebelumnya, jadi catatan lama tetap aman.
 const STORAGE_KEY = 'keuanganku.v1';
+
+const QUICK_KEY = 'keuanganku.cepat.v1';
 
 const CATEGORIES = {
   expense: ['Makan', 'Transport', 'Belanja', 'Tagihan', 'Hiburan', 'Kesehatan', 'Pendidikan', 'Lainnya'],
@@ -70,6 +73,19 @@ const DARK = {
 // ---------- helper ----------
 
 const dots = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+// Angka setelah koma (sen) ditampilkan tapi diabaikan, tidak digabung ke nominal.
+const cleanAmount = (s) => {
+  const p = String(s).split(',');
+  const whole = p[0].replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, 12);
+  return p.length > 1 ? whole + ',' + p[1].replace(/\D/g, '').slice(0, 2) : whole;
+};
+const formatAmount = (c) => {
+  const [whole, dec] = c.split(',');
+  return dots(whole) + (dec === undefined ? '' : ',' + dec);
+};
+const amountOf = (s) => parseInt(cleanAmount(s).split(',')[0] || '0', 10);
+const sameQuick = (a, b) =>
+  a.type === b.type && a.amount === b.amount && a.category === b.category && a.note === b.note;
 const rupiah = (n) => 'Rp ' + dots(Math.abs(n));
 const signedRupiah = (n) => (n < 0 ? '−' : '') + rupiah(n);
 
@@ -142,29 +158,79 @@ export default function App() {
   const [editing, setEditing] = useState(null);
   const [toast, setToast] = useState('');
   const toastTimer = useRef(null);
+  const [loadError, setLoadError] = useState(false);
+  const [quick, setQuick] = useState([]);
+  const [quickEdit, setQuickEdit] = useState(false);
+  const [matchOpen, setMatchOpen] = useState(false);
+  const [realText, setRealText] = useState('');
+  const [undoId, setUndoId] = useState(null);
+  const itemsRef = useRef([]);
 
   useEffect(() => {
     (async () => {
       try {
         const raw = await AsyncStorage.getItem(STORAGE_KEY);
-        if (raw) setItems(JSON.parse(raw));
+        if (raw) {
+          const arr = JSON.parse(raw);
+          if (!Array.isArray(arr)) throw new Error('data rusak');
+          itemsRef.current = arr;
+          setItems(arr);
+        }
       } catch (e) {
-        // abaikan, mulai dari kosong
+        // jangan timpa data lama yang gagal dibaca
+        setLoadError(true);
+      }
+      try {
+        const q = JSON.parse((await AsyncStorage.getItem(QUICK_KEY)) || '[]');
+        if (Array.isArray(q)) setQuick(q);
+      } catch (e) {
+        // tombol cepat boleh kosong
       }
       setLoaded(true);
     })();
     return () => clearTimeout(toastTimer.current);
   }, []);
 
-  const showToast = (msg) => {
+  const showToast = (msg, undo = null) => {
     setToast(msg);
+    setUndoId(undo);
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(''), 2400);
+    toastTimer.current = setTimeout(
+      () => {
+        setToast('');
+        setUndoId(null);
+      },
+      undo ? 5000 : 2400
+    );
   };
 
-  const persist = (next) => {
+  // Mengembalikan false kalau perubahan tidak boleh atau gagal disimpan.
+  const persist = async (change) => {
+    if (!loaded || loadError) {
+      showToast('Data belum bisa dibaca, perubahan tidak disimpan');
+      return false;
+    }
+    const before = itemsRef.current;
+    const next = change(before);
+    itemsRef.current = next;
     setItems(next);
-    AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
+    try {
+      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      return true;
+    } catch (e) {
+      itemsRef.current = before;
+      setItems(before);
+      Alert.alert('Gagal menyimpan', 'Perubahan tidak tersimpan di HP. Coba lagi.');
+      return false;
+    }
+  };
+
+  const saveQuick = (next) => {
+    setQuick(next);
+    if (!next.length) setQuickEdit(false);
+    AsyncStorage.setItem(QUICK_KEY, JSON.stringify(next)).catch(() =>
+      Alert.alert('Gagal menyimpan', 'Tombol cepat tidak tersimpan.')
+    );
   };
 
   const income = items.filter((t) => t.type === 'income').reduce((s, t) => s + t.amount, 0);
@@ -199,17 +265,51 @@ export default function App() {
     setEditing(null);
   };
 
-  const save = (t) => {
+  const save = async (t, asQuick) => {
     const wasEdit = !!editing;
-    persist(wasEdit ? items.map((x) => (x.id === t.id ? t : x)) : [...items, t]);
     closeForm();
+    const ok = await persist((list) => (wasEdit ? list.map((x) => (x.id === t.id ? t : x)) : [...list, t]));
+    if (!ok) return;
+    if (asQuick) {
+      const q = { type: t.type, amount: t.amount, category: t.category, note: t.note };
+      if (!quick.some((x) => sameQuick(x, q))) saveQuick([...quick, q]);
+    }
     showToast(wasEdit ? 'Perubahan disimpan' : 'Catatan ditambahkan');
   };
 
-  const remove = (id) => {
-    persist(items.filter((x) => x.id !== id));
+  const remove = async (id) => {
     closeForm();
-    showToast('Catatan dihapus');
+    if (await persist((list) => list.filter((x) => x.id !== id))) showToast('Catatan dihapus');
+  };
+
+  const quickLabel = (q) =>
+    (q.note || q.category) + ' ' + (q.type === 'income' ? '+' : '−') + rupiah(q.amount);
+
+  const pressQuick = async (q) => {
+    if (quickEdit) {
+      saveQuick(quick.filter((x) => !sameQuick(x, q)));
+      return;
+    }
+    const t = { ...q, id: newId(), createdAt: Date.now(), date: todayKey() };
+    if (await persist((list) => [...list, t])) showToast('Dicatat: ' + quickLabel(q), t.id);
+  };
+
+  const realFilled = /\d/.test(realText);
+  const diff = amountOf(realText) - balance;
+
+  const submitMatch = async () => {
+    if (!realFilled || diff === 0) return;
+    setMatchOpen(false);
+    const t = {
+      id: newId(),
+      createdAt: Date.now(),
+      type: diff > 0 ? 'income' : 'expense',
+      amount: Math.abs(diff),
+      category: 'Penyesuaian',
+      note: 'Cocokkan saldo',
+      date: todayKey(),
+    };
+    if (await persist((list) => [...list, t])) showToast('Saldo sudah dicocokkan');
   };
 
   const renderItem = ({ item: t }) => {
@@ -254,6 +354,20 @@ export default function App() {
           <Text style={[styles.tileAmount, { color: c.expense }]}>{rupiah(expense)}</Text>
         </View>
       </View>
+      {loadError ? (
+        <Text style={styles.errorText}>
+          Data lama tidak bisa dibaca. Pencatatan dihentikan supaya tidak tertimpa.
+        </Text>
+      ) : null}
+      <TouchableOpacity
+        style={styles.matchBtn}
+        onPress={() => {
+          setRealText('');
+          setMatchOpen(true);
+        }}
+      >
+        <Text style={styles.confirmBtnText}>Cocokkan saldo</Text>
+      </TouchableOpacity>
       <Segmented
         styles={styles}
         value={filter}
@@ -264,6 +378,24 @@ export default function App() {
           ['expense', 'Pengeluaran'],
         ]}
       />
+      {quick.length ? (
+        <View style={[styles.chips, { marginTop: 12 }]}>
+          {quick.map((q) => (
+            <Chip
+              key={JSON.stringify(q)}
+              label={(quickEdit ? '× ' : '') + quickLabel(q)}
+              onPress={() => pressQuick(q)}
+              styles={styles}
+            />
+          ))}
+          <Chip
+            label={quickEdit ? 'Selesai' : 'Hapus tombol'}
+            on={quickEdit}
+            onPress={() => setQuickEdit(!quickEdit)}
+            styles={styles}
+          />
+        </View>
+      ) : null}
     </View>
   );
 
@@ -303,10 +435,75 @@ export default function App() {
       </TouchableOpacity>
 
       {toast ? (
-        <View style={styles.toast} pointerEvents="none">
+        <View style={styles.toast} pointerEvents="box-none">
           <Text style={styles.toastText}>{toast}</Text>
+          {undoId ? (
+            <TouchableOpacity
+              onPress={async () => {
+                const id = undoId;
+                if (await persist((list) => list.filter((x) => x.id !== id))) showToast('Dibatalkan');
+              }}
+            >
+              <Text style={[styles.toastText, styles.undoText]}>Batalkan</Text>
+            </TouchableOpacity>
+          ) : null}
         </View>
       ) : null}
+
+      <Modal
+        visible={matchOpen}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => setMatchOpen(false)}
+      >
+        <View style={styles.scrim}>
+          <Pressable style={{ flex: 1 }} onPress={() => setMatchOpen(false)} />
+          <View style={styles.sheet}>
+            <View style={styles.sheetHead}>
+              <Text style={styles.sheetTitle}>Cocokkan saldo</Text>
+              <TouchableOpacity style={styles.closeBtn} onPress={() => setMatchOpen(false)} accessibilityLabel="Tutup">
+                <Text style={styles.closeText}>{'×'}</Text>
+              </TouchableOpacity>
+            </View>
+            <View style={styles.sheetBody}>
+              <Text style={styles.confirmText}>
+                Hitung semua uang yang kamu catat di sini (dompet, bank, e-wallet), lalu isi totalnya.
+              </Text>
+              <Text style={styles.fieldLabel}>Uang asli sekarang</Text>
+              <View style={styles.amountBox}>
+                <Text style={styles.prefix}>Rp</Text>
+                <TextInput
+                  style={styles.amountInput}
+                  value={formatAmount(realText)}
+                  onChangeText={(t) => setRealText(cleanAmount(t))}
+                  keyboardType="numeric"
+                  placeholder="0"
+                  placeholderTextColor={c.sub}
+                />
+              </View>
+              {realFilled ? (
+                <Text style={styles.fieldLabel}>
+                  {diff === 0
+                    ? 'Sudah cocok.'
+                    : diff > 0
+                      ? 'Uang asli lebih banyak ' + rupiah(diff) + '. Akan dicatat sebagai pemasukan.'
+                      : 'Uang asli kurang ' + rupiah(diff) + '. Akan dicatat sebagai pengeluaran.'}
+                </Text>
+              ) : null}
+              <View style={styles.actions}>
+                <TouchableOpacity
+                  style={[styles.saveBtn, (!realFilled || diff === 0) && { opacity: 0.5 }]}
+                  disabled={!realFilled || diff === 0}
+                  onPress={submitMatch}
+                >
+                  <Text style={styles.saveText}>Catat penyesuaian</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </View>
+      </Modal>
 
       <Modal
         visible={formOpen}
@@ -345,6 +542,7 @@ function FormSheet({ initial, colors: c, styles, onSave, onDelete, onClose }) {
   const [date, setDate] = useState(initial ? initial.date : todayKey());
   const [error, setError] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [asQuick, setAsQuick] = useState(false);
 
   const switchType = (t) => {
     if (t === type) return;
@@ -353,7 +551,7 @@ function FormSheet({ initial, colors: c, styles, onSave, onDelete, onClose }) {
   };
 
   const submit = () => {
-    const amount = parseInt(amountText || '0', 10);
+    const amount = amountOf(amountText);
     if (!amount || amount <= 0) {
       setError(true);
       return;
@@ -366,7 +564,7 @@ function FormSheet({ initial, colors: c, styles, onSave, onDelete, onClose }) {
       category,
       note: note.trim(),
       date,
-    });
+    }, asQuick);
   };
 
   return (
@@ -398,9 +596,9 @@ function FormSheet({ initial, colors: c, styles, onSave, onDelete, onClose }) {
           <Text style={styles.prefix}>Rp</Text>
           <TextInput
             style={styles.amountInput}
-            value={amountText ? dots(amountText) : ''}
+            value={formatAmount(amountText)}
             onChangeText={(t) => {
-              setAmountText(t.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, 12));
+              setAmountText(cleanAmount(t));
               setError(false);
             }}
             keyboardType="numeric"
@@ -441,6 +639,15 @@ function FormSheet({ initial, colors: c, styles, onSave, onDelete, onClose }) {
           placeholder="Contoh: makan siang di kantin"
           placeholderTextColor={c.sub}
         />
+
+        <View style={[styles.chips, { marginTop: 14 }]}>
+          <Chip
+            label={(asQuick ? '✓ ' : '') + 'Jadikan tombol cepat'}
+            on={asQuick}
+            onPress={() => setAsQuick(!asQuick)}
+            styles={styles}
+          />
+        </View>
 
         <View style={styles.actions}>
           {initial ? (
@@ -568,6 +775,18 @@ function makeStyles(c) {
       maxWidth: '90%',
     },
     toastText: { color: c.bg, fontSize: 14, textAlign: 'center' },
+
+    matchBtn: {
+      minHeight: 48,
+      marginBottom: 12,
+      borderRadius: 14,
+      borderWidth: 1,
+      borderColor: c.line,
+      backgroundColor: c.surface,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    undoText: { fontWeight: '700', textDecorationLine: 'underline', marginTop: 6 },
 
     // lembar form
     scrim: { flex: 1, backgroundColor: c.scrim },

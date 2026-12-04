@@ -127,6 +127,10 @@
     font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
   }
+  .quick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .quick:empty { display: none; }
+  .check { display: flex; align-items: center; gap: 8px; }
+  .toast button { border: 0; background: transparent; color: inherit; font-weight: 700; text-decoration: underline; margin-left: 12px; }
   .in { color: var(--income); }
   .out { color: var(--expense); }
 
@@ -390,6 +394,7 @@
           <p class="amt out" id="sumOut">Rp 0</p>
         </div>
       </div>
+      <button type="button" class="btn" id="matchBtn">Cocokkan saldo</button>
       <button type="button" class="btn primary desk-only" id="addDesk">+ Catat transaksi</button>
     </aside>
 
@@ -399,6 +404,7 @@
         <button type="button" data-f="income" aria-pressed="false">Pemasukan</button>
         <button type="button" data-f="expense" aria-pressed="false">Pengeluaran</button>
       </div>
+      <div class="quick" id="quick" role="group" aria-label="Tombol cepat"></div>
       <div id="list"></div>
     </main>
   </div>
@@ -434,6 +440,8 @@
       <label for="note">Catatan (opsional)</label>
       <textarea id="note" rows="3" maxlength="300" placeholder="Contoh: makan siang di kantin"></textarea>
 
+      <label class="check"><input type="checkbox" id="asQuick"> Jadikan tombol cepat</label>
+
       <div class="actions">
         <button type="button" class="btn danger" id="delBtn" hidden>Hapus</button>
         <button type="submit" class="btn primary" id="saveBtn">Simpan</button>
@@ -450,6 +458,22 @@
   </div>
 </div>
 
+<div class="sheet-wrap" id="matchWrap" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="matchTitle">
+    <div class="sheet-head">
+      <h2 id="matchTitle">Cocokkan saldo</h2>
+      <button type="button" class="icon-btn" id="matchClose" aria-label="Tutup">&times;</button>
+    </div>
+    <form id="matchForm" novalidate>
+      <p>Hitung semua uang yang kamu catat di sini (dompet, bank, e-wallet), lalu isi totalnya.</p>
+      <label for="real">Uang asli sekarang</label>
+      <div class="amount-box"><span>Rp</span><input id="real" type="text" inputmode="numeric" autocomplete="off" placeholder="0"></div>
+      <p id="diff" aria-live="polite"></p>
+      <div class="actions"><button type="submit" class="btn primary" id="matchSave" disabled>Catat penyesuaian</button></div>
+    </form>
+  </div>
+</div>
+
 <div class="toast" id="toast" role="status" hidden></div>
 
 <script>
@@ -462,7 +486,10 @@
     income: ['Uang saku', 'Gaji', 'Bonus', 'Usaha', 'Lainnya']
   };
 
+  var QUICK_KEY = 'keuanganku.cepat.v1';
   var items = [];
+  var broken = false;       // data lama tidak terbaca: jangan ditimpa
+  var quickEdit = false;
   var filter = 'all';
   var editing = null;
   var formType = 'expense';
@@ -482,6 +509,14 @@
 
   // ---------- format ----------
   function dots(v) { return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, '.'); }
+  // Angka setelah koma (sen) ditampilkan tapi diabaikan, tidak digabung ke nominal.
+  function cleanAmount(s) {
+    var p = String(s).split(',');
+    var whole = p[0].replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, 12);
+    return p.length > 1 ? whole + ',' + p[1].replace(/\D/g, '').slice(0, 2) : whole;
+  }
+  function formatAmount(c) { var p = c.split(','); return dots(p[0]) + (p.length > 1 ? ',' + p[1] : ''); }
+  function amountOf(s) { return parseInt(cleanAmount(s).split(',')[0] || '0', 10); }
   function rupiah(n) { return 'Rp ' + dots(Math.abs(n)); }
   function pad2(n) { return n < 10 ? '0' + n : String(n); }
   function keyOf(d) { return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
@@ -500,16 +535,30 @@
   function newId() { return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
 
   // ---------- penyimpanan lokal ----------
-  function lsLoad() {
+  // null berarti penyimpanan tidak bisa dibaca atau isinya rusak.
+  function lsRead(key) {
     try {
-      var raw = localStorage.getItem(LS_KEY);
+      var raw = localStorage.getItem(key);
       var arr = raw ? JSON.parse(raw) : [];
-      return Array.isArray(arr) ? arr : [];
-    } catch (e) { return []; }
+      return Array.isArray(arr) ? arr : null;
+    } catch (e) { return null; }
   }
-  function lsSave() {
-    try { localStorage.setItem(LS_KEY, JSON.stringify(items)); } catch (e) { /* abaikan */ }
+  function lsWrite(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch (e) { return false; }
   }
+  function lsLoad() {
+    var arr = lsRead(LS_KEY);
+    broken = arr === null;
+    return arr || [];
+  }
+  function lsSave() { return !broken && lsWrite(LS_KEY, items); }
+  // Baca ulang sebelum mengubah, supaya catatan dari tab lain tidak tertimpa.
+  function refresh() {
+    var arr = lsRead(LS_KEY);
+    broken = arr === null;
+    if (arr) items = arr;
+  }
+  function failMsg() { toast('GAGAL menyimpan. Catatan tidak tersimpan di perangkat ini.'); }
 
   // ---------- penyimpanan akun (db) ----------
   function body(it) {
@@ -678,6 +727,7 @@
     $('date').value = t ? t.date : todayKey();
     $('note').value = t ? t.note : '';
     $('delBtn').hidden = !t;
+    $('asQuick').checked = false;
     $('confirm').hidden = true;
     $('amountErr').hidden = true;
     $('amountBox').classList.remove('bad');
@@ -694,18 +744,24 @@
   }
 
   function saveItem(it) {
+    refresh();
+    var before = items.slice();
     var idx = -1;
     for (var i = 0; i < items.length; i++) if (items[i].id === it.id) idx = i;
     if (idx >= 0) items[idx] = it; else items.push(it);
-    lsSave();
+    if (!lsSave()) { items = before; render(); failMsg(); return false; }
     render();
     dbSave(it);
+    return true;
   }
   function removeItem(id) {
+    refresh();
+    var before = items;
     items = items.filter(function (t) { return t.id !== id; });
-    lsSave();
+    if (!lsSave()) { items = before; render(); failMsg(); return false; }
     render();
     dbRemove(id);
+    return true;
   }
 
   // ---------- peristiwa ----------
@@ -741,24 +797,26 @@
     renderCats();
   });
 
-  $('amount').addEventListener('input', function () {
-    var inp = $('amount');
-    var v = inp.value;
-    var pos = inp.selectionStart || 0;
-    var before = v.slice(0, pos).replace(/\D/g, '').length;
-    var digits = v.replace(/\D/g, '').replace(/^0+(?=\d)/, '').slice(0, 12);
-    var f = dots(digits);
-    inp.value = f;
-    var np = 0, c = 0;
-    while (np < f.length && c < before) { if (/\d/.test(f.charAt(np))) c++; np++; }
-    try { inp.setSelectionRange(np, np); } catch (e) { /* abaikan */ }
+  function bindAmount(inp, after) {
+    inp.addEventListener('input', function () {
+      var v = inp.value;
+      var before = v.slice(0, inp.selectionStart || 0).replace(/[^\d,]/g, '').length;
+      var f = formatAmount(cleanAmount(v));
+      inp.value = f;
+      var np = 0, c = 0;
+      while (np < f.length && c < before) { if (/[\d,]/.test(f.charAt(np))) c++; np++; }
+      try { inp.setSelectionRange(np, np); } catch (e) { /* abaikan */ }
+      after();
+    });
+  }
+  bindAmount($('amount'), function () {
     $('amountErr').hidden = true;
     $('amountBox').classList.remove('bad');
   });
 
   $('form').addEventListener('submit', function (e) {
     e.preventDefault();
-    var amt = parseInt($('amount').value.replace(/\D/g, '') || '0', 10);
+    var amt = amountOf($('amount').value);
     if (!amt || amt <= 0) {
       $('amountErr').hidden = false;
       $('amountBox').classList.add('bad');
@@ -775,7 +833,8 @@
       date: $('date').value || todayKey()
     };
     var wasEdit = !!editing;
-    saveItem(it);
+    if (!saveItem(it)) return;
+    if ($('asQuick').checked) addQuick(it);
     closeSheet();
     toast(wasEdit ? 'Perubahan disimpan' : 'Catatan ditambahkan');
   });
@@ -783,14 +842,97 @@
   $('delBtn').addEventListener('click', function () { $('confirm').hidden = false; });
   $('cancelDel').addEventListener('click', function () { $('confirm').hidden = true; });
   $('okDel').addEventListener('click', function () {
-    if (editing) removeItem(editing.id);
+    var ok = editing ? removeItem(editing.id) : false;
     closeSheet();
-    toast('Catatan dihapus');
+    if (ok) toast('Catatan dihapus');
   });
+
+  // ---------- cocokkan saldo ----------
+  function balanceNow() {
+    return items.reduce(function (s, t) { return s + (t.type === 'income' ? t.amount : -t.amount); }, 0);
+  }
+  function showDiff() {
+    var filled = /\d/.test($('real').value);
+    var d = amountOf($('real').value) - balanceNow();
+    $('matchSave').disabled = !filled || d === 0;
+    $('diff').textContent = !filled ? '' : d === 0 ? 'Sudah cocok.'
+      : d > 0 ? 'Uang asli lebih banyak ' + rupiah(d) + '. Akan dicatat sebagai pemasukan.'
+      : 'Uang asli kurang ' + rupiah(d) + '. Akan dicatat sebagai pengeluaran.';
+  }
+  function closeMatch() { $('matchWrap').hidden = true; document.body.classList.remove('lock'); }
+  $('matchBtn').addEventListener('click', function () {
+    refresh(); render();
+    $('real').value = '';
+    showDiff();
+    $('matchWrap').hidden = false;
+    document.body.classList.add('lock');
+  });
+  $('matchClose').addEventListener('click', closeMatch);
+  $('matchWrap').addEventListener('click', function (e) { if (e.target === $('matchWrap')) closeMatch(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeMatch(); });
+  bindAmount($('real'), showDiff);
+  $('matchForm').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (!/\d/.test($('real').value)) return;
+    refresh();
+    var d = amountOf($('real').value) - balanceNow();
+    if (!d) { showDiff(); return; }
+    if (!saveItem({ id: newId(), createdAt: Date.now(), type: d > 0 ? 'income' : 'expense', amount: Math.abs(d),
+      category: 'Penyesuaian', note: 'Cocokkan saldo', date: todayKey() })) return;
+    closeMatch();
+    toast('Saldo sudah dicocokkan');
+  });
+
+  // ---------- tombol cepat ----------
+  function quickList() { return lsRead(QUICK_KEY) || []; }
+  function same(a, b) { return a.type === b.type && a.amount === b.amount && a.category === b.category && a.note === b.note; }
+  function addQuick(it) {
+    var list = quickList();
+    var q = { type: it.type, amount: it.amount, category: it.category, note: it.note };
+    if (list.some(function (x) { return same(x, q); })) return;
+    list.push(q);
+    lsWrite(QUICK_KEY, list);
+    renderQuick();
+  }
+  function renderQuick() {
+    var box = $('quick'), list = quickList();
+    box.textContent = '';
+    if (!list.length) { quickEdit = false; return; }
+    list.forEach(function (q) {
+      var label = (q.note || q.category) + ' ' + (q.type === 'income' ? '+' : '−') + rupiah(q.amount);
+      var b = el('button', 'chip', quickEdit ? '× ' + label : label);
+      b.type = 'button';
+      b.addEventListener('click', function () {
+        if (quickEdit) {
+          lsWrite(QUICK_KEY, quickList().filter(function (x) { return !same(x, q); }));
+          renderQuick();
+          return;
+        }
+        var it = { id: newId(), createdAt: Date.now(), type: q.type, amount: q.amount, category: q.category, note: q.note, date: todayKey() };
+        if (!saveItem(it)) return;
+        toast('Dicatat: ' + label);
+        var undo = el('button', null, 'Batalkan');
+        undo.type = 'button';
+        undo.addEventListener('click', function () { if (removeItem(it.id)) toast('Dibatalkan'); });
+        $('toast').appendChild(undo);
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { $('toast').hidden = true; }, 5000);
+      });
+      box.appendChild(b);
+    });
+    var m = el('button', 'chip' + (quickEdit ? ' on' : ''), quickEdit ? 'Selesai' : 'Hapus tombol');
+    m.type = 'button';
+    m.addEventListener('click', function () { quickEdit = !quickEdit; renderQuick(); });
+    box.appendChild(m);
+  }
+
+  window.addEventListener('storage', function () { refresh(); render(); renderQuick(); });
 
   // ---------- mulai ----------
   items = lsLoad();
   render();
+  renderQuick();
+  if (broken) setSync('Data lama tidak bisa dibaca. Pencatatan dihentikan supaya tidak tertimpa.');
   connect().catch(function () { /* tetap pakai penyimpanan lokal */ });
 })();
 </script>

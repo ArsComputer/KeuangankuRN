@@ -33,6 +33,8 @@
 - **Filter** daftar: Semua, Pemasukan, atau Pengeluaran.
 - **Pilih tanggal** transaksi. Daftar dikelompokkan per hari (Hari ini, Kemarin, dan seterusnya).
 - **Jumlah otomatis berformat** rupiah dengan titik ribuan saat mengetik (`1500000` menjadi `1.500.000`).
+- **Cocokkan saldo**: isi uang asli, selisihnya dicatat sebagai Penyesuaian.
+- **Tombol cepat** untuk transaksi rutin, sekali ketuk langsung tercatat dan bisa dibatalkan.
 - **Konfirmasi sebelum hapus**, supaya tidak terhapus tanpa sengaja.
 - **Tema lembut** hijau sage yang tidak menyilaukan, otomatis mengikuti mode terang atau gelap di HP.
 - **Tanpa internet dan tanpa akun.** Semua data ada di perangkatmu.
